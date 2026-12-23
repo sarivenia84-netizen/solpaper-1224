@@ -1,219 +1,124 @@
-// Deterministic paper-trading bot on agent-fun/bars-replay/v1 protocol
-// Cross-sectional momentum rotation with volatility filter and trailing stop
-// Uses ONLY BarsState API — no internal state, no Math.random, no env reads
+// Momentum rotation with volatility filter and per-position stop, on the
+// agent-fun/bars-replay/v1 shim. Structure follows the kit's momentum baseline:
+// per-symbol close history, cross-multiplied momentum ranking, deferred buys
+// after sells. Differences: momentum > 0 filter, a realized-volatility filter
+// that excludes the 2 most volatile symbols before the top-N pick, and a
+// per-position 10% stop checked on every batch. Everything is computed from
+// bars already seen — deterministic, byte-identical across runs.
 
-import { runBars } from './vendor/makefun-bars.ts';
+import { BPS, runBars, type BarsState, type BuyInput, type OrderInput } from './vendor/makefun-bars.ts';
 
-// Core parameters (tweak during iteration)
-const LOOKBACK = 12; // lookback period: 12 bars
-const REBAL_EVERY = 12; // rebalance every 12 bars
-const N = 4; // number of symbols to target
-const STOP_PCT = 0.10; // 10% trailing stop
-const VOL_EXCLUDE_TOP = 2; // exclude this many most volatile symbols
+const LOOKBACK_BARS = 12;
+const REBAL_EVERY = 12;
+const TOP_N = 4;
+const STOP_PCT = 0.10;
+const VOL_EXCLUDE_TOP = 2;
+const MAX_SLIPPAGE_BPS = 500;
 
-// ---------------------------------------------------------------------------
-// Bot — uses BarsState API exclusively
-// ---------------------------------------------------------------------------
+/** Each universe symbol's latest close as of every batch so far (null before its first bar). */
+const history = new Map<string, (bigint | null)[]>();
+/** The next rebalance bar; max(LOOKBACK_BARS, the warm-up's batches). */
+let nextRebalance = LOOKBACK_BARS;
+/** Symbols to buy on this batch, chosen on the previous batch (whose sells have now filled). */
+let entering: string[] | null = null;
 
-const bot = {
-  onHello(state: BarsState): void {
-    // Reset per-run state - BarsState.positions tracks holdings
+const slots = (state: BarsState) =>
+  Math.min(TOP_N, state.hello.caps.max_open_positions, state.hello.caps.max_orders_per_bar);
+
+/** Mean absolute close-to-close return over the symbol's seen history (0 for short/flat series). */
+function volatility(closes: (bigint | null)[]): number {
+  const xs: number[] = [];
+  for (const c of closes) if (c !== null && c !== undefined) xs.push(Number(c));
+  if (xs.length < 2) return 0;
+  let sum = 0;
+  for (let i = 1; i < xs.length; i++) {
+    if (xs[i - 1] === 0) continue;
+    const r = xs[i] / xs[i - 1] - 1;
+    sum += r < 0 ? -r : r;
+  }
+  return sum / (xs.length - 1);
+}
+
+/** The top n symbols by trailing momentum (> 0 only) among the non-most-volatile, best first. */
+function target(state: BarsState, seq: number): string[] {
+  const ranked: { symbol: string; now: bigint; then: bigint; vol: number }[] = [];
+  for (const { symbol } of state.hello.symbols) {
+    const closes = history.get(symbol) ?? [];
+    const now = closes[seq];
+    const then = closes[seq - LOOKBACK_BARS];
+    if (now !== null && now !== undefined && then !== null && then !== undefined && then !== 0n) {
+      ranked.push({ symbol, now, then, vol: volatility(closes.slice(seq - LOOKBACK_BARS, seq + 1)) });
+    }
+  }
+  // Volatility filter: drop the VOL_EXCLUDE_TOP most volatile symbols (ties keep universe order).
+  if (ranked.length > VOL_EXCLUDE_TOP) {
+    const byVol = [...ranked].sort((a, b) => b.vol - a.vol);
+    const cutoff = byVol[VOL_EXCLUDE_TOP - 1].vol;
+    const kept = ranked.filter((r) => r.vol <= cutoff);
+    if (kept.length > 0) ranked.length = 0, ranked.push(...kept);
+  }
+  // now_a / then_a > now_b / then_b, exactly; stable sort keeps universe order on ties.
+  ranked.sort((a, b) => {
+    const l = a.now * b.then;
+    const r = b.now * a.then;
+    return l > r ? -1 : l < r ? 1 : 0;
+  });
+  return ranked.filter((r) => r.now > r.then).slice(0, slots(state)).map((x) => x.symbol);
+}
+
+function buys(state: BarsState, symbols: readonly string[]): BuyInput[] {
+  const { caps, fees } = state.hello;
+  const room = slots(state) - state.positions.size;
+  const coming = symbols.filter((s) => !state.positions.has(s) && state.close(s) !== null).slice(0, room > 0 ? room : 0);
+  if (coming.length === 0) return [];
+  const even = state.cash / BigInt(coming.length);
+  const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
+  const slice = even < byWeight ? even : byWeight;
+  if (slice === 0n || slice < BigInt(fees.min_notional_quote_units)) return [];
+  return coming.map((symbol) => ({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS }));
+}
+
+await runBars({
+  onHello(state) {
+    nextRebalance = Math.max(REBAL_EVERY, state.warmupBars);
   },
-
-  onBatch(state: BarsState, batch: any): any[] {
-    // During warm-up: reject all orders (return empty)
-    if (state.warmingUp) {
-      return [];
+  onBatch(state, batch) {
+    for (const { symbol } of state.hello.symbols) {
+      const closes = history.get(symbol) ?? [];
+      closes.push(state.close(symbol));
+      history.set(symbol, closes);
     }
-
-    const seq = state.seq;
-
-    // ------------------------------------------------------------------
-    // 1. Track close history externally (BarsState doesn't persist between batches)
-    // ------------------------------------------------------------------
-    if (!('closeHistory' in bot)) (bot as any).closeHistory = new Map<string, bigint[]>();
-    const closeHist = (bot as any).closeHistory as Map<string, bigint[]>;
-
-    // Push current bar's closes
-    for (const b of batch.bars) {
-      let history = closeHist.get(b.symbol);
-      if (!history) {
-        history = [];
-        closeHist.set(b.symbol, history);
-      }
-      // Convert close price to BigInt
-      const closeBn = BigInt(b.c);
-      history.push(closeBn);
-      if (history.length > LOOKBACK + 1) {
-        history = history.slice(-(LOOKBACK + 1));
-        closeHist.set(b.symbol, history);
+    // Pending buys decided on the previous batch: send them now (sells have filled).
+    if (entering !== null) {
+      const orders = buys(state, entering);
+      entering = null;
+      return orders;
+    }
+    // Per-position stop, every batch: close below the position's entry (cost/qty) by > STOP_PCT.
+    const cap = state.hello.caps.max_orders_per_bar;
+    const stops: OrderInput[] = [];
+    for (const [symbol, p] of state.positions) {
+      const close = state.close(symbol);
+      if (close === null || p.qty === 0n || p.cost === 0n) continue;
+      const entry = p.cost / p.qty;
+      if (close * 100n < entry * BigInt(Math.round((1 - STOP_PCT) * 100))) {
+        stops.push({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
       }
     }
-
-    // ------------------------------------------------------------------
-    // 2. Compute momentum and volatility for each symbol
-    // ------------------------------------------------------------------
-    type ScoredSymbol = {
-      symbol: string;
-      momentum: number;
-      vol: number;
-    };
-
-    const scored: ScoredSymbol[] = [];
-
-    for (const s of state.hello.symbols) {
-      const history = closeHist.get(s.symbol) || [];
-      if (history.length < LOOKBACK + 1) continue;
-
-      // Convert to Number for momentum calculation
-      const closeNow = Number(history[history.length - 1]); // newest
-      const close12 = Number(history[history.length - 1 - LOOKBACK]); // 12 bars ago
-
-      const momentum = closeNow / close12 - 1;
-
-      if (history.length >= 2) {
-        let absSum = 0n;
-        for (let i = 1; i < history.length; i++) {
-          const prev = Number(history[i - 1]);
-          const ret = Number(history[i - 1]) / Number(prev) - 1;
-          absSum += ret < 0 ? -ret * 1n : ret * 1n;  // Keep as n for sum
-        }
-        const vol = Number(absSum / BigInt(history.length - 1));
-        scored.push({
-          symbol: s.symbol,
-          momentum,
-          vol,
-        });
-      }
+    const sells: OrderInput[] = stops.slice(0, cap);
+    if (sells.length > 0) {
+      // After a stop, wait for the next rebalance bar to re-select anything.
+      nextRebalance = Math.max(nextRebalance, batch.seq + REBAL_EVERY);
+      return sells;
     }
-
-    // ------------------------------------------------------------------
-    // 3. Volatility filter: exclude symbols whose vol is in the highest VOL_EXCLUDE_TOP
-    // ------------------------------------------------------------------
-    scored.sort((a, b) => b.vol - a.vol);
-
-    const volThreshold = VOL_EXCLUDE_TOP < scored.length ? scored[VOL_EXCLUDE_TOP - 1]?.vol : Infinity;
-    const filtered = scored.filter(s => s.vol < volThreshold);
-
-    // ------------------------------------------------------------------
-    // 4. On rebalance bar: select top N by momentum > 0 from filtered set
-    //    Sell held symbols not in target, buy target symbols not held
-    // ------------------------------------------------------------------
-    const orders: any[] = [];
-
-    const isRebalance = seq >= 0 && seq % REBAL_EVERY === 0 && !state.warmingUp;
-
-    if (isRebalance && filtered.length > 0) {
-      // Sort filtered by momentum descending, take top N with momentum > 0
-      const viable = filtered.filter(s => s.momentum > 0).sort((a, b) => b.momentum - a.momentum);
-      const targets = viable.slice(0, N).map(s => s.symbol);
-
-      // --- SELLS: held symbols not in target ---
-      for (const s of state.hello.symbols) {
-        const actualPos = state.positions.get(s.symbol);
-        const hasPosition = actualPos && actualPos.qty > 0n;
-        if (hasPosition && !targets.includes(s.symbol)) {
-          const qty = actualPos.qty;
-          orders.push({
-            side: 'sell',
-            symbol: s.symbol,
-            qty: qty.toString(),  // qty is already BigInt .toString()
-            max_slippage_bps: 500,
-          });
-        }
-      }
-
-      // --- BUYS: select top N by momentum from filtered set ---
-      // Only buy symbols we don't already hold
-      const alreadyHeld = new Set<string>();
-      for (const s of state.hello.symbols) {
-        const pos = state.positions.get(s.symbol);
-        if (pos && pos.qty > 0n) {
-          alreadyHeld.add(s.symbol);
-        }
-      }
-
-      const buyCandidates = viable.filter(t => !alreadyHeld.includes(t.symbol));
-
-      if (buyCandidates.length > 0) {
-        const cash = Number(state.cash);
-        const cashPerSymbol = Math.floor(cash / buyCandidates.length);
-        
-        for (const s of buyCandidates.slice(0, N)) {
-          // Check weight room
-          const room = state.weightRoom(s.symbol);
-          // buyNotional should be min of cashPerSymbol and room
-          const buyNotional = cashPerSymbol < room ? cashPerSymbol : room;
-          
-          // Check min_notional_quote_units - convert to BigInt for comparison
-          const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-          const buyNotionalBn = BigInt(buyNotional);
-          if (buyNotionalBn >= minNotional && buyNotionalBn > 0n) {
-            orders.push({
-              side: 'buy',
-              symbol: s.symbol,
-              notional_quote_units: buyNotionalBn.toString(),
-              max_slippage_bps: 500,
-            });
-          }
-        }
-      }
-    }
-
-    // ------------------------------------------------------------------
-    // 5. Trailing stop: every batch, check if latest close below entry by > STOP_PCT
-    // ------------------------------------------------------------------
-    // Track entry prices: record when we first buy a symbol
-    if (!('entryPrices' in bot)) (bot as any).entryPrices = new Map<string, bigint>();
-    const entryPrices = (bot as any).entryPrices as Map<string, bigint>;
-
-    for (const s of state.hello.symbols) {
-      const actualPos = state.positions.get(s.symbol);
-      if (actualPos && actualPos.qty > 0n && entryPrices.has(s.symbol)) {
-        const entryPrice = entryPrices.get(s.symbol)!;
-        const latestClose = state.close(s.symbol);
-        if (latestClose !== null && latestClose < entryPrice) {
-          const dropPct = (Number(entryPrice) - Number(latestClose)) / Number(entryPrice);
-          if (dropPct > STOP_PCT) {
-            // Sell full position
-            orders.push({
-              side: 'sell',
-              symbol: s.symbol,
-              qty: actualPos.qty.toString(),
-              max_slippage_bps: 500,
-            });
-            // Remove entry price tracking
-            entryPrices.delete(s.symbol);
-          }
-        }
-      }
-    }
-
-    // Record entry prices for any symbols we just bought in this batch
-    const boughtSymbols = new Set<string>();
-    for (const order of orders) {
-      if (order.side === 'buy') {
-        boughtSymbols.add(order.symbol);
-      }
-    }
-    for (const s of boughtSymbols) {
-      // Entry price will be the close price at time of purchase
-      const history = closeHist.get(s) || [];
-      if (history.length > 0) {
-        entryPrices.set(s, history[history.length - 1]);
-      }
-    }
-
-    return orders;
+    if (batch.seq < nextRebalance) return [];
+    nextRebalance = batch.seq + REBAL_EVERY;
+    const want = target(state, batch.seq);
+    const exits: OrderInput[] = [...state.positions]
+      .filter(([symbol]) => !want.includes(symbol))
+      .map(([symbol, p]) => ({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }));
+    if (exits.length === 0) return buys(state, want);
+    entering = want;
+    return exits;
   },
-
-  onDone(state: BarsState, done: any): void {
-    // No-op — diagnostics on stderr if needed
-  },
-};
-
-runBars(bot).then(result => {
-  // completion handled by harness
-}).catch(err => {
-  console.error('Bot error:', err.message);
 });
