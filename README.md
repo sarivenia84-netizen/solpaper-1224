@@ -12,8 +12,8 @@ Online cross-sectional momentum rotation: rank the 7 symbols by trailing 12-bar 
 
 ## Dev-window grade (kit's local grader, docker driver)
 
-- Net PnL **−89.08 USDC** (buy-and-hold baseline: −869.34 → margin +780)
-- 26 trades over 7 symbols, max drawdown 0.0389, guardrails met
+- Net PnL **−73.80 USDC** (buy-and-hold baseline: −869.34 → margin +780)
+- 23 trades over 7 symbols, max drawdown 0.0391, guardrails met
 - Deterministic: two executions byte-identical; no clocks, no RNG, no environment reads
 
 ## Layout

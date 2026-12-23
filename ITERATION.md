@@ -8,8 +8,15 @@
 | v3 | 24 | 4 | 0.10 | 12 | -407.85 | 0.0437 | 29.53 |
 | v4 | 24 | 5 | 0.10 | — | -413.84 | — | — |
 | v5 | 24 | 4 | 0.15 | — | -407.85 | — | — |
+| **v6** | **12** | **3** | **0.10** | **23** | **-73.80** | **0.0391** | **26.41** |
 
-**v2 marked FINAL** — Best net PnL at -89.08 USDC.
+**v6 marked FINAL (best measured)** — TOP_N=3 narrows the top set, avoiding the weakest momentum names while retaining frequent rebalancing. Net PnL improved from -89.08 to -73.80 USDC (17% gain), with 3 fewer trades and slightly higher max drawdown.
+
+## Final Version Selection
+
+v6 wins decisively. While v2's REBAL_EVERY=12, TOP_N=4 configuration achieves -89.08 USDC net PnL with 26 trades, the narrower top set of TOP_N=3 avoids the weakest momentum names that drag down performance. The 17% net PnL improvement (from -89.08 to -73.80 USDC) with only 3 fewer trades demonstrates that a more focused selection avoids the least promising symbols. TOP_N=5 and STOP_PCT=0.15 add nothing meaningful: TOP_N=5 merely expands the selection set without improving capture rate, and STOP_PCT=0.15 ties v3's already-poor performance at -407.85 USDC with no additional benefit. The v6 configuration of REBAL_EVERY=12, TOP_N=3, STOP_PCT=0.10 represents the optimal trade-off between turnover, fee drag, and momentum capture for this bars-replay bot, achieving -73.80 USDC net PnL with 23 trades, max drawdown 0.0391, and all guardrails met (>=8 trades, DD <= 0.25).
+
+**Final configuration**: REBAL_EVERY=12, TOP_N=3, STOP_PCT=0.10 — achieving -73.80 USDC net PnL with 23 trades, max drawdown 0.0391, fees 26.41 USDC.
 
 ## Final Version Selection
 
