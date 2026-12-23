@@ -41,7 +41,9 @@ const bot = {
         history = [];
         closeHist.set(b.symbol, history);
       }
-      history.push(BigInt(b.c));
+      // Convert close price to BigInt
+      const closeBn = BigInt(b.c);
+      history.push(closeBn);
       if (history.length > LOOKBACK + 1) {
         history = history.slice(-(LOOKBACK + 1));
         closeHist.set(b.symbol, history);
@@ -63,23 +65,24 @@ const bot = {
       const history = closeHist.get(s.symbol) || [];
       if (history.length < LOOKBACK + 1) continue;
 
-      const closeNow = history[history.length - 1]; // newest
-      const close12 = history[history.length - 1 - LOOKBACK]; // 12 bars ago
+      // Convert to Number for momentum calculation
+      const closeNow = Number(history[history.length - 1]); // newest
+      const close12 = Number(history[history.length - 1 - LOOKBACK]); // 12 bars ago
 
-      const momentum = Number(closeNow) / Number(close12) - 1;
+      const momentum = closeNow / close12 - 1;
 
       if (history.length >= 2) {
         let absSum = 0n;
         for (let i = 1; i < history.length; i++) {
-          const prev = history[i - 1];
-          const ret = Number(history[i - 1]) / Number(prev) - 1n;
-          absSum += ret < 0 ? -ret : ret;
+          const prev = Number(history[i - 1]);
+          const ret = Number(history[i - 1]) / Number(prev) - 1;
+          absSum += ret < 0 ? -ret * 1n : ret * 1n;  // Keep as n for sum
         }
-        const vol = absSum / BigInt(history.length - 1);
+        const vol = Number(absSum / BigInt(history.length - 1));
         scored.push({
           symbol: s.symbol,
           momentum,
-          vol: Number(vol),
+          vol,
         });
       }
     }
@@ -114,7 +117,7 @@ const bot = {
           orders.push({
             side: 'sell',
             symbol: s.symbol,
-            qty: qty.toString(),
+            qty: qty.toString(),  // qty is already BigInt .toString()
             max_slippage_bps: 500,
           });
         }
@@ -133,21 +136,23 @@ const bot = {
       const buyCandidates = viable.filter(t => !alreadyHeld.includes(t.symbol));
 
       if (buyCandidates.length > 0) {
-        const cash = state.cash;
-        const cashPerSymbol = cash / BigInt(buyCandidates.length);
+        const cash = Number(state.cash);
+        const cashPerSymbol = Math.floor(cash / buyCandidates.length);
         
         for (const s of buyCandidates.slice(0, N)) {
           // Check weight room
           const room = state.weightRoom(s.symbol);
+          // buyNotional should be min of cashPerSymbol and room
           const buyNotional = cashPerSymbol < room ? cashPerSymbol : room;
           
-          // Check min_notional_quote_units
+          // Check min_notional_quote_units - convert to BigInt for comparison
           const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
-          if (buyNotional >= minNotional && buyNotional > 0n) {
+          const buyNotionalBn = BigInt(buyNotional);
+          if (buyNotionalBn >= minNotional && buyNotionalBn > 0n) {
             orders.push({
               side: 'buy',
               symbol: s.symbol,
-              notional_quote_units: buyNotional.toString(),
+              notional_quote_units: buyNotionalBn.toString(),
               max_slippage_bps: 500,
             });
           }
@@ -168,8 +173,8 @@ const bot = {
         const entryPrice = entryPrices.get(s.symbol)!;
         const latestClose = state.close(s.symbol);
         if (latestClose !== null && latestClose < entryPrice) {
-          const dropPct = Number(entryPrice) - Number(latestClose);
-          if (dropPct / Number(entryPrice) > STOP_PCT) {
+          const dropPct = (Number(entryPrice) - Number(latestClose)) / Number(entryPrice);
+          if (dropPct > STOP_PCT) {
             // Sell full position
             orders.push({
               side: 'sell',
@@ -182,12 +187,9 @@ const bot = {
           }
         }
       }
-      // Record entry price when we buy (set on the next rebalance if a buy happened)
-      // We'll set it below after the buy orders are determined
     }
 
-    // Record entry prices for any symbols we just bought
-    // We need to track which symbols got bought in this batch
+    // Record entry prices for any symbols we just bought in this batch
     const boughtSymbols = new Set<string>();
     for (const order of orders) {
       if (order.side === 'buy') {
@@ -195,9 +197,7 @@ const bot = {
       }
     }
     for (const s of boughtSymbols) {
-      // Entry price will be the price at which we bought
-      // Since we buy on this batch and it fills on next bar, 
-      // we record the current close as provisional entry
+      // Entry price will be the close price at time of purchase
       const history = closeHist.get(s) || [];
       if (history.length > 0) {
         entryPrices.set(s, history[history.length - 1]);
