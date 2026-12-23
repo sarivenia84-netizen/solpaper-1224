@@ -37,7 +37,7 @@ function reply(seq: number, orders: any[]): string {
 interface SymbolData {
   symbol: string;
   closeHistory: number[]; // close prices as numbers, newest first
-  entryPrice: number | null; // entry price as number (from notional/qty)
+  entryPrice: number | null; // entry price as number
   positionQty: number; // held qty as number (non-negative integer)
   costQuoteUnits: number; // cost as number (non-negative integer)
 }
