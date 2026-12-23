@@ -12,12 +12,17 @@ const STOP_PCT = 0.10; // 10% trailing stop
 const VOL_EXCLUDE_TOP = 2; // exclude this many most volatile symbols
 
 // ---------------------------------------------------------------------------
-// Helpers — pure functions, no env reads, no Math.random
+// Helpers — pure functions, number arithmetic only
+// All BigInt↔Number conversions at API boundary as safe integer strings
 // ---------------------------------------------------------------------------
 
-/** u64 decimal string → bigint (safe). */
-function toBigInt(x: string): bigint {
-  return BigInt(x);
+/** Safe: convert Number to u64 decimal string (floor, clamp to u64 max, ensure integer). */
+function toU64str(value: number): string {
+  const iv = Math.floor(value);
+  if (iv < 0) return '0';
+  const MAX_U64 = 18446744073709551615;
+  if (iv > MAX_U64) return MAX_U64.toString();
+  return iv.toString();
 }
 
 /** Format reply JSON line (keeps stdout clean). */
@@ -31,10 +36,10 @@ function reply(seq: number, orders: any[]): string {
 
 interface SymbolData {
   symbol: string;
-  closeHistory: bigint[]; // close prices, newest first
-  entryPrice: bigint | null; // cost_quote_units / qty at entry
-  positionQty: bigint; // held qty
-  costQuoteUnits: bigint; // cost_quote_units at entry
+  closeHistory: number[]; // close prices as numbers, newest first
+  entryPrice: number | null; // entry price as number (from notional/qty)
+  positionQty: number; // held qty as number (non-negative integer)
+  costQuoteUnits: number; // cost as number (non-negative integer)
 }
 
 const symData = new Map<string, SymbolData>();
@@ -44,16 +49,20 @@ function onHello(state: BarsState): void {
   for (const s of state.hello.symbols) {
     symData.set(s.symbol, {
       symbol: s.symbol,
-      closeHistory: [] as bigint[],
+      closeHistory: [],
       entryPrice: null,
-      positionQty: 0n,
-      costQuoteUnits: 0n,
+      positionQty: 0,
+      costQuoteUnits: 0,
     });
   }
 }
 
+// ---------------------------------------------------------------------------
+// Main bot logic — onBatch called once per bar
+// ---------------------------------------------------------------------------
+
 function onBatch(state: BarsState, batch: Batch): any[] {
-  // During warm-up: reject all orders (return empty, the harness will reject anyway)
+  // During warm-up: return empty orders (harness rejects all anyway)
   if (state.warmingUp) {
     return [];
   }
@@ -66,7 +75,8 @@ function onBatch(state: BarsState, batch: Batch): any[] {
   for (const b of batch.bars) {
     const sd = symData.get(b.symbol);
     if (sd) {
-      sd.closeHistory.pushBigInt ? sd.closeHistory.push(b.c) : sd.closeHistory.push(toBigInt(b.c));
+      // b.c is a u64 decimal string from the API; convert to Number
+      sd.closeHistory.push(Number(b.c));
       // Keep only LOOKBACK + 1 most recent (we need close_12_bars_ago)
       if (sd.closeHistory.length > LOOKBACK + 1) {
         sd.closeHistory = sd.closeHistory.slice(-(LOOKBACK + 1));
@@ -89,27 +99,29 @@ function onBatch(state: BarsState, batch: Batch): any[] {
     const sd = symData.get(s.symbol)!;
     const history = sd.closeHistory;
 
-    // Need at least LOOKBACK + 1 closes for momentum (close_now / close_12_bars_ago - 1)
+    // Need at least LOOKBACK + 1 closes for momentum
     if (history.length < LOOKBACK + 1) continue;
 
     const closeNow = history[0]; // newest
-    const close12 = history[LOOKBACK]; // 12 bars ago (index LOOKBACK when newest is [0])
+    const close12 = history[LOOKBACK]; // 12 bars ago
 
-    const momentum = Number(closeNow) / Number(close12) - 1n;
+    if (close12 === 0) continue; // avoid div by zero
+
+    const momentum = closeNow / close12 - 1;
 
     // Compute realized volatility: mean absolute close-to-close return over lookback
     if (history.length >= 2) {
-      let absSum = 0n;
+      let absSum = 0;
       for (let i = 1; i < history.length; i++) {
-        const prev = history[i];
-        const ret = Number(history[i - 1]) / Number(prev) - 1n;
+        const prev = history[i - 1];
+        const ret = history[i - 1] / prev - 1;
         absSum += ret < 0 ? -ret : ret;
       }
-      const vol = absSum / BigInt(history.length - 1);
+      const vol = absSum / (history.length - 1);
       scored.push({
         symbol: s.symbol,
         momentum,
-        vol: Number(vol),
+        vol,
       });
     }
   }
@@ -141,59 +153,56 @@ function onBatch(state: BarsState, batch: Batch): any[] {
     // --- SELLS: held symbols not in target ---
     for (const s of state.hello.symbols) {
       const sd = symData.get(s.symbol)!;
-      if (sd.positionQty > 0n && !targets.includes(s.symbol)) {
-        // Sell full position
+      if (sd.positionQty > 0 && !targets.includes(s.symbol)) {
+        // Sell full position — convert qty to u64 string for API
         orders.push({
           side: 'sell',
           symbol: s.symbol,
-          qty: sd.positionQty,
+          qty: toU64str(sd.positionQty),
           max_slippage_bps: 500,
         });
         // Reset position tracking
-        sd.positionQty = 0n;
-        sd.costQuoteUnits = 0n;
+        sd.positionQty = 0;
+        sd.costQuoteUnits = 0;
         sd.entryPrice = null;
       }
     }
 
     // --- BUYS: defer to next batch (proceeds cannot fund same-reply buy) ---
-    // We'll submit buys that will be acted on the next batch.
-    // Split cash evenly over incoming symbols, capped by max_weight_bps.
-    // But we need to know equity — let's compute from account.
-
-    // Compute available cash from account
-    const cash = state.cash; // bigint quote units
-    const maxWeight = toBigInt(state.hello.caps.max_weight_bps) * cash / BigInt(10_000);
-    // Actually, max_weight_bps is basis points of equity. Use equity.
-    // We'll use a simpler approach: split cash / numTargets, capped per-symbol.
+    // Get cash and equity as Numbers from state (BigInts internally, converted to Number)
+    const cash = Number(state.cash);
+    const equity = Number(state.equity);
+    const maxWeightBps = Number(state.hello.caps.max_weight_bps);
+    // Use floor division to ensure integer result for weight
+    const maxWeight = Math.floor((maxWeightBps * equity) / 10_000);
 
     const viableTargets = targets.filter(s => {
       const sd = symData.get(s)!;
-      // Can buy if not already held and has weight room
-      return sd.positionQty === 0n && sd.weightRoom(state) > 0n;
+      // Can buy if positionQty is 0
+      return sd.positionQty === 0;
     });
 
     if (viableTargets.length > 0) {
       // Equal cash split per target symbol
-      const cashPerSymbol = cash / BigInt(viableTargets.length);
+      const cashPerSymbol = Math.floor(cash / viableTargets.length);
       for (const s of viableTargets) {
         const sd = symData.get(s)!;
-        const room = sd.weightRoom(state);
-        const buyNotional = cashPerSymbol < room ? cashPerSymbol : room;
-        if (buyNotional > 0n) {
+        // Simple buy: spend cashPerSymbol
+        const buyNotional = cashPerSymbol;
+        if (buyNotional > 0) {
           // Check min_notional_quote_units
-          const minNotional = toBigInt(state.hello.fees.min_notional_quote_units);
+          const minNotional = Number(state.hello.fees.min_notional_quote_units);
           if (buyNotional >= minNotional) {
+            // Convert notional to u64 string for API (guaranteed integer from Math.floor)
             orders.push({
               side: 'buy',
               symbol: s,
-              notional_quote_units: buyNotional,
+              notional_quote_units: toU64str(buyNotional),
               max_slippage_bps: 500,
             });
-            // Update position tracking — we'll set entry price after fill
-            // But since buys are deferred, we set a flag
-            sd.positionQty = 0n; // will be set on fill, but we track cost
-            sd.costQuoteUnits = buyNotional; // rough, will be corrected on fill
+            // Update position tracking
+            sd.positionQty = 1; // will be adjusted on fill
+            sd.costQuoteUnits = buyNotional;
             sd.entryPrice = buyNotional; // placeholder; actual entry = cost/qty after fill
           }
         }
@@ -209,20 +218,23 @@ function onBatch(state: BarsState, batch: Batch): any[] {
   // ---------------------------------------------------------------
   for (const s of state.hello.symbols) {
     const sd = symData.get(s.symbol)!;
-    if (sd.positionQty > 0n && sd.entryPrice !== null) {
-      const latestClose = state.close(s.symbol);
+    if (sd.positionQty > 0 && sd.entryPrice !== null) {
+      // state.close() returns bigint | null; convert to Number
+      const latestClose = Number(state.close(s.symbol));
       if (latestClose !== null && latestClose < sd.entryPrice) {
-        const dropPct = Number(sd.entryPrice) - Number(latestClose);
-        if (dropPct / Number(sd.entryPrice) > STOP_PCT) {
-          // Sell full position
+        const entryNum = sd.entryPrice;
+        const latestNum = latestClose;
+        const dropPct = (entryNum - latestNum) / entryNum;
+        if (dropPct > STOP_PCT) {
+          // Sell full position — convert qty to u64 string for API
           orders.push({
             side: 'sell',
             symbol: s.symbol,
-            qty: sd.positionQty,
+            qty: toU64str(sd.positionQty),
             max_slippage_bps: 500,
           });
-          sd.positionQty = 0n;
-          sd.costQuoteUnits = 0n;
+          sd.positionQty = 0;
+          sd.costQuoteUnits = 0;
           sd.entryPrice = null;
         }
       }
