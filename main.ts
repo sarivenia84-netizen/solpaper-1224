@@ -10,7 +10,7 @@ import { BPS, runBars, type BarsState, type BuyInput, type OrderInput } from './
 
 const LOOKBACK_BARS = 12;
 const REBAL_EVERY = 24;
-const TOP_N = 4;
+const TOP_N = 5;
 const STOP_PCT = 0.10;
 const VOL_EXCLUDE_TOP = 2;
 const MAX_SLIPPAGE_BPS = 500;
